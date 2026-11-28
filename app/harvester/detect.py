@@ -88,7 +88,24 @@ MODERN_UE_EVIDENCE = {".pak", ".utoc", ".ucas", ".uasset", ".uexp", ".ubulk",
                       "marker"}
 
 # engines whose backend is a Python driver that walks the whole folder itself
-WHOLE_TREE_ENGINES = {"strangers", "audio"}
+WHOLE_TREE_ENGINES = {"strangers", "audio", "loose"}
+
+# Files that are already usable as they sit: some games (Munch's Oddysee is one)
+# ship unpacked, so there is nothing to extract - only to collect.
+LOOSE_TEXTURES = {".tga", ".dds", ".png", ".bmp", ".jpg", ".jpeg"}
+LOOSE_AUDIO = {".ogg", ".wav", ".mp3", ".flac"}
+LOOSE_MODELS = {".nif", ".kf", ".obj", ".fbx", ".gltf", ".glb", ".dae"}
+LOOSE_EXTS = LOOSE_TEXTURES | LOOSE_AUDIO | LOOSE_MODELS
+VIDEO_EXTS = {".wmv", ".bik", ".bk2", ".mp4", ".avi", ".webm", ".usm", ".mkv", ".ogv"}
+LOOSE_MIN_ALONE = 20         # loose files needed for a job when nothing else was found
+LOOSE_MIN_BESIDE = 200       # ...and when a real engine was found as well
+
+# Not game content: never reported as "data nothing here can read"
+_ORDINARY = {".exe", ".dll", ".txt", ".cfg", ".ini", ".xml", ".json", ".log", ".pdb", ".h",
+             ".inc", ".inf", ".lua", ".vdf", ".so", ".dylib", ".pdf", ".html", ".htm", ".css",
+             ".js", ".ico", ".cur", ".ttf", ".otf", ".url", ".bat", ".sh", ".manifest", ".md",
+             ".rtf", ".csv", ".yaml", ".yml", ".lnk", ".cache", ".acf", ""}
+UNREAD_MIN_BYTES = 100 * 1024 * 1024
 
 UE_CONTAINER_EXTS = {".pak", ".utoc", ".ucas", ".uasset", ".uexp", ".ubulk", ".umap"}
 UE_CLIMB_DIRS = {"paks", "content"}
@@ -159,6 +176,7 @@ class Finding:
     sample: list[str] = field(default_factory=list)
     ue: UEVersion | None = None
     weak: bool = False           # evidence too thin to be worth a job on its own
+    detail: str = ""             # replaces the "N candidate files" wording when set
     locations: list[Path] = field(default_factory=list)  # every folder holding containers
 
     @property
@@ -175,6 +193,8 @@ class Detection:
     scanned: int
     truncated: bool
     note: str = ""
+    unread: list = field(default_factory=list)   # (ext, files, bytes) no backend reads
+    videos: int = 0
 
     @property
     def best(self) -> Finding | None:
@@ -183,12 +203,16 @@ class Detection:
     def summary(self) -> str:
         if not self.findings:
             return (f"{self.note}\n" if self.note else "") + \
-                   f"Nothing recognisable under {self.root}."
+                   f"Nothing recognisable under {self.root}." + \
+                   ("\n" + "\n".join(self._unread_lines()) if self.unread else "")
         lines = ([f"Note: {self.note}"] if self.note else []) + \
                 [f"Scanned {self.scanned} files under {self.root}"
                  + (" (stopped early - very large tree)" if self.truncated else "")]
         for f in self.findings:
             names = ", ".join(f.sample[:4])
+            if f.detail:
+                lines.append(f"  {f.label}: {f.detail}")
+                continue
             lines.append(f"  {f.label}: {len(f.files)} candidate file(s), score {f.score}"
                          + ("  (weak - not worth a job on its own)" if f.weak else "")
                          + (f"  e.g. {names}" if names else ""))
@@ -204,7 +228,19 @@ class Detection:
                     lines.append(f"      ...and {len(f.locations) - 6} more")
             if f.ue:
                 lines.append("  " + f.ue.summary().replace("\n", "\n  "))
+        lines += self._unread_lines()
         return "\n".join(lines)
+
+    def _unread_lines(self) -> list[str]:
+        if not self.unread:
+            return []
+        parts = ", ".join(f"{ext} {size / 1073741824:.1f} GB in {n} file(s)"
+                          if size >= 1073741824 else
+                          f"{ext} {size / 1048576:.0f} MB in {n} file(s)"
+                          for ext, n, size in self.unread[:4])
+        return [f"  NOT READABLE YET: {parts}. No backend here opens "
+                f"{'that format' if len(self.unread) == 1 else 'those formats'}, so whatever "
+                f"is packed inside stays packed."]
 
 
 def _iter_files(root: Path, limit: int = MAX_SCAN_FILES, state: dict | None = None):
@@ -300,6 +336,8 @@ def detect(root: Path, limit: int = MAX_SCAN_FILES) -> Detection:
                     seen[where] = seen.get(where, 0) + 1
 
     walk_state: dict = {}
+    by_ext: dict[str, list[int]] = {}        # ext -> [files, bytes]
+    loose_files: list[Path] = []
     for entry, is_dir in _iter_files(root, limit, walk_state):
         rel = str(entry.relative_to(root)) if entry != root else entry.name
         for rx, engine, weight, name_too in marker_rx:
@@ -309,6 +347,16 @@ def detect(root: Path, limit: int = MAX_SCAN_FILES) -> Detection:
             continue
         scanned += 1
         ext = entry.suffix
+        low = ext.lower()
+        try:
+            nbytes = entry.stat().st_size
+        except OSError:
+            nbytes = 0
+        seen_ext = by_ext.setdefault(low, [0, 0])
+        seen_ext[0] += 1
+        seen_ext[1] += nbytes
+        if low in LOOSE_EXTS and len(loose_files) < 500:
+            loose_files.append(entry)
         sig = SIGNATURES.get(ext) or SIGNATURES.get(ext.lower())
         if sig and sig[0] == "strangers" and not smb.is_smb(entry):
             sig = None
@@ -392,8 +440,25 @@ def detect(root: Path, limit: int = MAX_SCAN_FILES) -> Detection:
                 finding.engine = "ue4"
             break
 
+    # games that ship unpacked: offer to collect what is already usable
+    count = lambda exts: sum(by_ext.get(e, [0, 0])[0] for e in exts)   # noqa: E731
+    tex, snd, mdl = count(LOOSE_TEXTURES), count(LOOSE_AUDIO), count(LOOSE_MODELS)
+    real = [f for f in findings if not f.weak]
+    if tex + snd + mdl >= (LOOSE_MIN_BESIDE if real else LOOSE_MIN_ALONE):
+        nif = by_ext.get(".nif", [0, 0])[0]
+        findings.append(Finding(
+            "loose", tex + snd + mdl, loose_files, [p.name for p in loose_files[:6]],
+            detail=(f"{tex:,} texture(s), {snd:,} sound(s), {mdl:,} model/animation file(s) "
+                    f"are sitting in the folder unpacked - they get copied out as they are"
+                    + (f"  ({nif:,} are NetImmerse/Gamebryo .nif models)" if nif else ""))))
+
     det = Detection(root, findings, scanned, truncated)
     det.note = _resolve_note
+    det.videos = count(VIDEO_EXTS)
+    readable = {e.lower() for e in SIGNATURES} | LOOSE_EXTS | VIDEO_EXTS | _ORDINARY
+    det.unread = sorted(((e, n, b) for e, (n, b) in by_ext.items()
+                         if e not in readable and b >= UNREAD_MIN_BYTES),
+                        key=lambda t: -t[2])
     return det
 
 

@@ -12,6 +12,8 @@ is only evidence, not the work list - and returns a process-style exit code.
 from __future__ import annotations
 
 import os
+import shutil
+import struct
 import subprocess
 from pathlib import Path
 from typing import Callable
@@ -81,12 +83,42 @@ def audio_files(target: Path) -> list[Path]:
             if not (p.suffix.lower() == ".awb" and p.with_suffix("").as_posix().lower() in acb)]
 
 
+def _bnk_has_audio(path: Path) -> bool:
+    """A Wwise SoundBank only carries sound if it has a DATA chunk. Most are
+    event lists (BKHD + HIRC) pointing at audio streamed from somewhere else."""
+    try:
+        with open(path, "rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            pos = 0
+            while pos + 8 <= size:
+                fh.seek(pos)
+                tag, length = struct.unpack("<4sI", fh.read(8))
+                if pos == 0 and tag != b"BKHD":
+                    return True          # not a Wwise bank at all: let vgmstream decide
+                if tag == b"DATA":
+                    return length > 0
+                pos += 8 + length
+    except (OSError, struct.error):
+        return True
+    return False
+
+
 def run_vgmstream(exe: Path, target: Path, out_dir: Path, log: Log, cancelled: Cancelled,
                   on_proc: Callable[[subprocess.Popen | None], None]) -> int:
     files = audio_files(target)
     if not files:
         log("   no sound banks found under the target")
         return 1
+    hollow = [p for p in files if p.suffix.lower() == ".bnk" and not _bnk_has_audio(p)]
+    if hollow:
+        skip = set(hollow)
+        files = [p for p in files if p not in skip]
+        log(f"   {len(hollow):,} Wwise bank(s) hold only event data, no sound - the audio "
+            f"they play is stored elsewhere in the game. Skipped.")
+        if not files:
+            log("   that leaves nothing to decode: this game keeps its audio inside its "
+                "main archives, not in these banks")
+            return 1
     log(f"   {len(files)} sound file(s) to decode to .wav")
     ok = failed = 0
     for n, src in enumerate(files, 1):
@@ -118,7 +150,10 @@ def run_vgmstream(exe: Path, target: Path, out_dir: Path, log: Log, cancelled: C
         else:
             failed += 1
             tail = (text or b"").decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
-            log(f"   {src.name}: not decoded ({tail[0][:160]})")
+            if failed <= 5:
+                log(f"   {src.name}: not decoded ({tail[0][:160]})")
+            elif failed == 6:
+                log("   ...further failures are counted, not listed")
             try:
                 dest.rmdir()
             except OSError:
@@ -128,13 +163,64 @@ def run_vgmstream(exe: Path, target: Path, out_dir: Path, log: Log, cancelled: C
     return 0 if ok else 1
 
 
-DRIVERS = {"smb", "vgmstream"}
+# --------------------------------------------------------------------------
+# Loose files
+# --------------------------------------------------------------------------
+
+def run_loose(target: Path, out_dir: Path, log: Log, cancelled: Cancelled,
+              on_proc: Callable[[subprocess.Popen | None], None]) -> int:
+    from .detect import LOOSE_EXTS
+    root = target if target.is_dir() else target.parent
+    out_res = out_dir.resolve()
+    copied = same = failed = 0
+    kinds: dict[str, int] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        if cancelled():
+            log("   cancelled")
+            break
+        here = Path(dirpath)
+        # an output folder inside the game folder must not be copied into itself
+        dirnames[:] = sorted(d for d in dirnames if (here / d).resolve() != out_res
+                             and out_res not in (here / d).resolve().parents)
+        for name in filenames:
+            src = here / name
+            ext = src.suffix.lower()
+            if ext not in LOOSE_EXTS:
+                continue
+            dest = out_dir / src.relative_to(root)
+            try:
+                if dest.is_file() and dest.stat().st_size == src.stat().st_size:
+                    same += 1
+                    continue
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src, dest)
+                copied += 1
+                kinds[ext] = kinds.get(ext, 0) + 1
+            except OSError as exc:
+                failed += 1
+                if failed <= 5:
+                    log(f"   {src.name}: {exc}")
+            if (copied + same) % 2000 == 0 and copied + same:
+                log(f"   {copied + same:,} file(s) so far")
+    top = ", ".join(f"{n:,} {e}" for e, n in sorted(kinds.items(), key=lambda kv: -kv[1])[:8])
+    log(f"   copied {copied:,} file(s)" + (f": {top}" if top else "")
+        + (f"; {same:,} already there" if same else "")
+        + (f"; {failed:,} could not be copied" if failed else ""))
+    if kinds.get(".nif"):
+        log("   .nif models are NetImmerse/Gamebryo files, copied as they are - Blender "
+            "opens them with the NifTools add-on")
+    return 0 if copied or same else 1
+
+
+DRIVERS = {"smb", "vgmstream", "loose"}
 
 
 def run(driver: str, exe: Path | None, target: Path, out_dir: Path, log: Log,
         cancelled: Cancelled, on_proc: Callable[[subprocess.Popen | None], None]) -> int:
     if driver == "smb":
         return run_smb(target, out_dir, log, cancelled, on_proc)
+    if driver == "loose":
+        return run_loose(target, out_dir, log, cancelled, on_proc)
     if driver == "vgmstream":
         if exe is None:
             raise RuntimeError("vgmstream is not installed - Backends tab -> Get missing")
