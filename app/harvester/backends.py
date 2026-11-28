@@ -223,6 +223,21 @@ _register(Backend(
 ))
 
 _register(Backend(
+    key="loose",
+    name="Loose file collector",
+    engines=("loose",),
+    summary="Built into the app. Some games ship unpacked: textures, sounds and models are "
+            "ordinary files in the game folder. This copies them into the output folder, "
+            "keeping the folder layout, so they sit beside everything else you extracted.",
+    homepage="https://github.com/Lowther117/game-asset-harvester",
+    licence="MIT-0 (part of this app)",
+    builtin=True,
+    driver="loose",
+    notes="Files are copied, never converted. NetImmerse/Gamebryo .nif models need the "
+          "NifTools add-on to open in Blender. Videos are left where they are.",
+))
+
+_register(Backend(
     key="smb",
     name="Stranger's Wrath reader",
     engines=("strangers",),
@@ -248,6 +263,7 @@ ENGINE_LABELS = {
     "unity": "Unity",
     "godot": "Godot",
     "strangers": "Oddworld: Stranger's Wrath",
+    "loose": "Loose files (already unpacked)",
     "audio": "Sound banks (FMOD / Wwise / XACT / CRI)",
     "generic": "Generic / other archive",
 }
@@ -262,6 +278,7 @@ ENGINE_PREFERENCE = {
     "unity": ("assetstudio",),
     "godot": ("gdre",),
     "strangers": ("smb",),
+    "loose": ("loose",),
     "audio": ("vgmstream",),
     "generic": ("quickbms",),
 }

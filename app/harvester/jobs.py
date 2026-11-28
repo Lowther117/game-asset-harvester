@@ -48,7 +48,8 @@ UE_GAME_TAGS = [
 
 CATEGORIES = {
     "Meshes": {".gltf", ".glb", ".psk", ".pskx", ".psa", ".fbx", ".obj", ".uemodel",
-               ".ueanim", ".uepose", ".usd", ".usda", ".usdz", ".dae", ".md5mesh"},
+               ".ueanim", ".uepose", ".usd", ".usda", ".usdz", ".dae", ".md5mesh",
+               ".nif", ".kf"},
     "Textures": {".png", ".tga", ".dds", ".jpg", ".jpeg", ".webp", ".bmp", ".hdr",
                  ".exr", ".tif", ".tiff", ".ktx", ".ktx2"},
     "Audio": {".wav", ".ogg", ".mp3", ".flac", ".bnk", ".wem", ".at9", ".opus"},
@@ -883,10 +884,14 @@ class Runner:
                 return
         job.target = original_target
         self._probe_dir = None
+        reason = job.message if job.status == "failed" else ""
         job.status = "failed"
-        job.message = ("nothing converted with any of the settings tried. "
-                       + (MAPPINGS_ADVICE if job.needs_mappings else
-                          "This game may need an AES key, or a backend that supports it."))
+        if job.engine.startswith("ue"):
+            job.message = ("nothing converted with any of the settings tried. "
+                           + (MAPPINGS_ADVICE if job.needs_mappings else
+                              "This game may need an AES key, or a backend that supports it."))
+        else:
+            job.message = reason or "nothing came out - see the lines above for why"
         self.log(f"== {job.message}")
         self.on_update(job)
 
