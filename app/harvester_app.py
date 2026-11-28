@@ -178,10 +178,20 @@ def cmd_probe(args) -> int:
 
 
 def cmd_extract(args) -> int:
-    src = Path(args.source).expanduser()
-    if not src.exists():
-        print(f"No such path: {src}")
-        return 2
+    sources: list[Path] = []
+    for raw in args.source:
+        src = Path(raw).expanduser()
+        if not src.exists():
+            print(f"No such path: {src}")
+            return 2
+        sources.append(src)
+    if args.library:
+        # each argument is a folder OF games (steamapps\\common): queue every game in it
+        sources = [g for lib in sources if lib.is_dir()
+                   for g in sorted(lib.iterdir(), key=lambda p: p.name.lower()) if g.is_dir()]
+        if not sources:
+            print("No game folders found in that library.")
+            return 2
     opts = config.load()
     if args.out:
         opts.output_root = str(Path(args.out).expanduser())
@@ -201,37 +211,46 @@ def cmd_extract(args) -> int:
         opts.bms_script = args.bms
     opts.organise = bool(args.organise)
 
-    det = detect(src)
-    print(det.summary())
-    jobs = plan_jobs(det, opts, include_weak=bool(args.brute))
-    if not jobs:
-        print("Nothing to do - no supported engine detected.")
+    runner = Runner(print)
+    every: list = []
+    for n, src in enumerate(sources, 1):
+        if len(sources) > 1:
+            print(f"\n######## game {n}/{len(sources)}: {src.name}")
+        det = detect(src)
+        print(det.summary())
+        jobs = plan_jobs(det, opts, include_weak=bool(args.brute))
+        if not jobs:
+            print("Nothing to do - no supported engine detected.")
+            continue
+        every += jobs
+        if args.dry_run:
+            for job in jobs:
+                backend = REGISTRY[job.backend_key]
+                try:
+                    argv = build_command(backend, job, opts, job_output_dir(job, opts))
+                    print(" ".join(f'"{a}"' if " " in a else a for a in argv))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"# {job.label}: {exc}")
+            continue
+        if args.brute:
+            for job in jobs:
+                mapping = opts.mappings
+                if job.needs_mappings and not mapping:
+                    found, note = mapping_lib.resolve(
+                        job.game, extra_roots=[src], allow_download=True, log=print)
+                    print(note or "")
+                    mapping = str(found) if found else ""
+                runner.run_brute(job, opts, mapping)
+        else:
+            runner.run_all(jobs, opts)
+    if not every:
         return 1
     if args.dry_run:
-        for job in jobs:
-            backend = REGISTRY[job.backend_key]
-            try:
-                argv = build_command(backend, job, opts, job_output_dir(job, opts))
-                print(" ".join(f'"{a}"' if " " in a else a for a in argv))
-            except Exception as exc:  # noqa: BLE001
-                print(f"# {job.label}: {exc}")
         return 0
-
-    runner = Runner(print)
-    if args.brute:
-        for job in jobs:
-            mapping = opts.mappings
-            if job.needs_mappings and not mapping:
-                found, note = mapping_lib.resolve(
-                    job.game, extra_roots=[src], allow_download=True, log=print)
-                print(note or "")
-                mapping = str(found) if found else ""
-            runner.run_brute(job, opts, mapping)
-    else:
-        runner.run_all(jobs, opts)
-    failed = [j for j in jobs if j.status == "failed"]
-    for job in jobs:
-        print(f"{job.status:10s} {job.label}: {job.message}")
+    print()
+    for job in every:
+        print(f"{job.status:10s} {job.game}: {job.label}: {job.message}")
+    failed = [j for j in every if j.status == "failed"]
     if failed:
         print(f"PROBLEMS FOUND: {len(failed)} job(s) failed")
         return 1
@@ -680,7 +699,10 @@ def main() -> int:
     p.set_defaults(func=cmd_probe)
 
     p = sub.add_parser("extract", help="run headless")
-    p.add_argument("source")
+    p.add_argument("source", nargs="+", help="one or more game folders (or archives)")
+    p.add_argument("--library", action="store_true",
+                   help="treat each source as a folder OF games (e.g. steamapps\\common) "
+                        "and extract every game in it")
     p.add_argument("--out")
     p.add_argument("--mesh", choices=["glb", "psk", "ueformat", "fbx", "none"])
     p.add_argument("--texture", choices=["png", "tga", "jpg", "webp", "none"])

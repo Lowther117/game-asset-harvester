@@ -33,7 +33,8 @@ class App(tk.Tk):
         self.opts = config.load()
         self.theme_name = theme.from_settings({"theme": self.opts.theme, "dark": self.opts.dark})
         self.dark = theme.is_dark(self.theme_name)
-        self.detection: Detection | None = None
+        self.detection: Detection | None = None      # the first game scanned
+        self.detections: list[Detection] = []        # every game scanned, in order
         self.jobs: list[Job] = []
         self.prefer: dict[str, str] = {}
         # worker threads never touch widgets: they put log lines (str) or
@@ -119,8 +120,14 @@ class App(tk.Tk):
         ttk.Entry(src, textvariable=self.var_source).grid(
             row=0, column=0, sticky="ew", padx=(PAD, 4), pady=PAD)
         ttk.Button(src, text="Game folder...", command=self._pick_folder).grid(row=0, column=1, padx=2)
-        ttk.Button(src, text="Single file...", command=self._pick_file).grid(row=0, column=2, padx=2)
-        ttk.Button(src, text="Scan", command=self._scan).grid(row=0, column=3, padx=(2, PAD))
+        ttk.Button(src, text="Add another game...", command=self._add_folder).grid(row=0, column=2, padx=2)
+        ttk.Button(src, text="Whole library...", command=self._pick_library).grid(row=0, column=3, padx=2)
+        ttk.Button(src, text="Single file...", command=self._pick_file).grid(row=0, column=4, padx=2)
+        ttk.Button(src, text="Scan", command=self._scan).grid(row=0, column=5, padx=(2, PAD))
+        ttk.Label(src, text="Several games: add them one at a time, or pick a library folder "
+                            "(e.g. steamapps\\common) to queue every game in it. "
+                            "They are separated by ;").grid(
+            row=1, column=0, columnspan=6, sticky="w", padx=PAD, pady=(0, PAD))
         src.columnconfigure(0, weight=1)
 
         found = ttk.LabelFrame(parent, text="What was found")
@@ -342,6 +349,44 @@ class App(tk.Tk):
             self.var_source.set(d)
             self._scan()
 
+    def _sources(self) -> list[Path]:
+        """Every game folder / archive in the Source box. Several are separated by ;"""
+        out: list[Path] = []
+        for part in self.var_source.get().split(";"):
+            part = part.strip().strip('"')
+            if part and Path(part).exists() and Path(part) not in out:
+                out.append(Path(part))
+        return out
+
+    def _add_folder(self) -> None:
+        d = filedialog.askdirectory(title="Pick another game's install folder",
+                                    initialdir=paths.default_save_dir())
+        if d:
+            have = [str(p) for p in self._sources()]
+            if str(Path(d)) not in have:
+                have.append(str(Path(d)))
+            self.var_source.set("; ".join(have))
+            self._scan()
+
+    def _pick_library(self) -> None:
+        """Queue every game in a library folder such as steamapps\\common."""
+        d = filedialog.askdirectory(title="Pick a folder that holds several games "
+                                          "(for example steamapps\\common)",
+                                    initialdir=paths.default_save_dir())
+        if not d:
+            return
+        try:
+            games = sorted((p for p in Path(d).iterdir() if p.is_dir()),
+                           key=lambda p: p.name.lower())
+        except OSError as exc:
+            messagebox.showinfo("Game Asset Harvester", f"Could not read that folder: {exc}")
+            return
+        if not games:
+            messagebox.showinfo("Game Asset Harvester", "That folder has no game folders in it.")
+            return
+        self.var_source.set("; ".join(str(p) for p in games))
+        self._scan()
+
     def _pick_file(self) -> None:
         f = filedialog.askopenfilename(title="Pick an archive")
         if f:
@@ -377,26 +422,53 @@ class App(tk.Tk):
             var.set(f)
 
     def _scan(self, then: Callable[[], None] | None = None) -> None:
-        src = self.var_source.get().strip()
-        if not src or not Path(src).exists():
+        sources = self._sources()
+        if not sources:
             messagebox.showinfo("Game Asset Harvester", "Pick a game folder or archive first.")
             return
-        self.status.configure(text="Scanning the whole folder...")
+        self.status.configure(text="Scanning the whole folder..." if len(sources) == 1
+                              else f"Scanning {len(sources)} games...")
         self.progress.start(12)
 
         def work():
-            det = detect(Path(src))
-            self._post(lambda: self._scan_done(det, then))
+            dets = []
+            for n, src in enumerate(sources, 1):
+                if len(sources) > 1:
+                    self.log(f"scanning {n}/{len(sources)}: {src}")
+                try:
+                    dets.append(detect(src))
+                except Exception as exc:  # noqa: BLE001 - one bad folder must not stop the rest
+                    self.log(f"  could not scan {src}: {exc}")
+            self._post(lambda: self._scan_done(dets, then))
 
         threading.Thread(target=work, daemon=True).start()
 
-    def _scan_done(self, det: Detection, then: Callable[[], None] | None = None) -> None:
+    def _scan_done(self, dets: list[Detection],
+                   then: Callable[[], None] | None = None) -> None:
         self.progress.stop()
-        self.detection = det
-        self.log(det.summary())
+        self.detections = dets
+        self.detection = dets[0] if dets else None
         opts = self._collect()
-        self.jobs = plan_jobs(det, opts, self.prefer)
+        self.jobs = []
+        for d in dets:
+            self.log(d.summary())
+            self.jobs += plan_jobs(d, opts, self.prefer)
         self._refresh_jobs()
+        if len(dets) > 1:
+            with_jobs = len({j.source for j in self.jobs})
+            self.status.configure(
+                text=f"{len(self.jobs)} job(s) ready across {with_jobs} of {len(dets)} game(s)"
+                + ("" if with_jobs == len(dets) else
+                   ' - "Extract everything" will still try the rest'))
+            if then:
+                then()
+            return
+        if not dets:
+            self.status.configure(text="Nothing could be scanned - see the log")
+            if then:
+                then()
+            return
+        det = dets[0]
         weak = [f for f in det.findings if f.weak]
         if weak and not self.jobs:
             self.log("The only thing found was a handful of loose data files, which no "
@@ -447,6 +519,8 @@ class App(tk.Tk):
             if job.message:
                 state = f"{job.status} - {job.message}"
             label = job.engine_label or ENGINE_LABELS.get(job.engine, job.engine)
+            if len(self.detections) > 1:
+                label = f"{job.game}:  {label}"
             files = self._files_for(job)
             if files:
                 label = f"{label}  ({len(files)} container(s))"
@@ -473,10 +547,11 @@ class App(tk.Tk):
         """The container files the scan actually matched for this job - only the
         ones under its own target, so two Unity data folders (or two archives)
         each list their own files rather than both listing everything."""
-        if not self.detection:
+        det = next((d for d in self.detections if str(d.root) == job.source), self.detection)
+        if not det:
             return []
         target = Path(job.target)
-        for f in self.detection.findings:
+        for f in det.findings:
             if f.engine == job.engine:
                 mine = [p for p in f.files if Path(p) == target or target in Path(p).parents]
                 return mine or ([target] if target.is_file() else [])
@@ -525,19 +600,36 @@ class App(tk.Tk):
         self.progress.start(12)
         self.status.configure(text="Extracting...")
         self.nb.select(self.tab_log)
+        opts = self._per_game(opts)
         self.runner.start(self.jobs, opts, on_finish=lambda jobs: self._post(self._run_done))
+
+    def _per_game(self, opts: ExportOptions) -> ExportOptions:
+        """With several games queued, the fields that only make sense for ONE game
+        (AES key, mappings, UE version, QuickBMS script) are worked out per game
+        instead of one typed value being forced onto all of them."""
+        if len({j.source for j in self.jobs}) < 2:
+            return opts
+        typed = [name for name, value, default in (
+            ("AES key", opts.aes_key, ""), ("mappings", opts.mappings, ""),
+            ("UE version", (opts.ue_game_tag or "auto").lower(), "auto"),
+            ("QuickBMS script", opts.bms_script, "")) if value.strip() != default]
+        if typed:
+            self.log(f"Several games are queued, so the {', '.join(typed)} you typed "
+                     f"{'is' if len(typed) == 1 else 'are'} ignored for this run - each "
+                     f"game gets its own, found automatically.")
+        return replace(opts, aes_key="", mappings="", ue_game_tag="auto", bms_script="")
 
     def _find_mappings(self) -> None:
         """Get a .usmap for this game without going looking for one."""
         if not self.jobs:
             messagebox.showinfo("Game Asset Harvester", "Scan a game folder first.")
             return
-        game = self.jobs[0].game or Path(self.var_source.get()).name
+        game = self.jobs[0].game or Path(self.jobs[0].source).name
         self.nb.select(self.tab_log)
         self.status.configure(text=f"Looking for mappings for {game}...")
         self.progress.start(12)
 
-        source = self.var_source.get() or "."    # read Tk variables on the Tk thread only
+        source = self.jobs[0].source or "."
 
         def work():
             self.log(f"Looking for a .usmap for {game}")
@@ -562,11 +654,12 @@ class App(tk.Tk):
 
     def _find_key(self) -> None:
         """Pull the AES key out of the shipping exe and prove it against the pak."""
-        src = self.var_source.get().strip()
-        if not src:
+        sources = self._sources()
+        if not sources:
             messagebox.showinfo("Game Asset Harvester", "Pick a game folder first.")
             return
-        root = Path(src) if Path(src).is_dir() else Path(src).parent
+        src = sources[0]            # with several games queued this is the first one
+        root = src if src.is_dir() else src.parent
         if getattr(self, "detection", None):
             root = self.detection.root
         game = self.jobs[0].game if self.jobs else root.name
@@ -610,8 +703,10 @@ class App(tk.Tk):
             return
         opts = self._collect()
         # brute force means brute force: include the findings too weak to queue normally
-        if getattr(self, "detection", None):
-            self.jobs = plan_jobs(self.detection, opts, self.prefer, include_weak=True)
+        if self.detections:
+            self.jobs = []
+            for d in self.detections:
+                self.jobs += plan_jobs(d, opts, self.prefer, include_weak=True)
             self._refresh_jobs()
         if not self.jobs:
             messagebox.showinfo("Game Asset Harvester", "Scan a game folder first.")
@@ -637,12 +732,24 @@ class App(tk.Tk):
         self.log("")
         self.log("== extracting the whole folder. Every container found is covered, and "
                  "each job tries settings in turn until one converts something.")
+        opts = self._per_game(opts)
+        games = list(dict.fromkeys(j.source for j in self.jobs))
+        if len(games) > 1:
+            self.log(f"== {len(games)} games queued, done one after another:")
+            for g in games:
+                self.log(f"     {Path(g).name}")
 
         def work():
             try:
+                current = ""
                 for job in self.jobs:
                     if self.runner._cancel.is_set():
                         break
+                    if len(games) > 1 and job.source != current:
+                        current = job.source
+                        self.log("")
+                        self.log(f"######## game {games.index(current) + 1}/{len(games)}: "
+                                 f"{Path(current).name}")
                     mapping = opts.mappings
                     if job.needs_mappings and not mapping:
                         found, note = mapping_lib.resolve(
@@ -672,6 +779,19 @@ class App(tk.Tk):
         ok = sum(1 for j in self.jobs if j.status == "done")
         total = sum(j.produced for j in self.jobs)
         self.status.configure(text=f"Finished: {ok}/{len(self.jobs)} job(s), {total} file(s)")
+        games = list(dict.fromkeys(j.source for j in self.jobs))
+        if len(games) > 1:
+            self.log("")
+            self.log("== summary")
+            for g in games:
+                mine = [j for j in self.jobs if j.source == g]
+                files = sum(j.produced for j in mine)
+                state = (f"{files:,} file(s)" if files else
+                         "nothing extracted - " + (mine[0].message or mine[0].status))
+                self.log(f"   {Path(g).name}: {state}")
+            got = sum(1 for g in games if any(j.produced for j in self.jobs if j.source == g))
+            self.status.configure(
+                text=f"Finished: {got}/{len(games)} game(s) gave assets, {total:,} file(s)")
         self._refresh_jobs()
         if total:
             self._open_out()
