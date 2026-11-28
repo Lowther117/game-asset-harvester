@@ -39,6 +39,8 @@ first run. The exe you build carries the copies you downloaded yourself.
 | Unreal Engine 1–4 | **UE Viewer (umodel)** | Better for older UE1–UE3 games. No UE5 support |
 | Unity | **AssetStudioModCLI** | Textures to PNG/TGA, meshes to OBJ (FBX only via its animator mode), MonoBehaviour dumps |
 | Godot | **Godot RE Tools** | `.pck` files and exes with an embedded pck, full project recovery and GDScript decompilation |
+| Sound banks in any game (FMOD `.fsb`/`.bank`, Wwise `.bnk`/`.wem`, XACT `.xwb`, CRI `.acb`/`.awb`) | **vgmstream** | Every sound in every bank decoded to `.wav`, named, one folder per bank |
+| Oddworld: Stranger's Wrath (`.smb` bundles) | **built into the app** | No outside tool reads these, so the Harvester does it itself: textures to `.dds`, geometry to `.obj` + `.mtl` with textures wired up, Granny animations as `.gr2`, the game font as BMFont `.fnt` + `.png` |
 | Anything else | **QuickBMS** | Script-driven. Needs a `.bms` script per game, from the same site |
 
 ### Where FModel went
@@ -111,6 +113,13 @@ a browser user-agent and referer and works through every candidate link it can f
 rather than giving up on the first 404. If they all fail it tells you the page to get it
 from and the exact folder to unzip it into — `backends\<name>\`, which is searched
 before anything baked into the exe.
+
+QuickBMS is the usual one: its site refuses some download clients with a 403. The app
+now retries through Windows' own `curl` and PowerShell, and if those are refused too it
+looks in your Downloads folder. So the fix is: download `quickbms.zip` in your browser,
+press **Get missing** again, and it installs from that copy. **Install from zip...** on
+the Backends tab (or `fetch-backends quickbms --from-zip <file>`) does the same for a zip
+kept anywhere else.
 
 ### If a download grabs the wrong file
 
@@ -261,6 +270,21 @@ Two cases used to produce a run that could never work:
   `.arc`/`.wad`) are the only generic evidence, the finding is flagged **weak**: still reported in the scan so you can see what was there, but not
   queued, because QuickBMS cannot open them without a game-specific `.bms` script.
   **Extract everything** still tries them.
+
+### Stranger's Wrath notes
+
+- Models come out Z-up in game units, one `.obj` per `.geo`, one object per material.
+- Textures are `.dds` with their mipmaps, which Blender opens directly. `name.bmp` and
+  `name.tga` are different images in this game, so they land as `name.dds` and
+  `name_tga.dds`.
+- Normal maps are object-space, so they look rainbow-coloured. That is how they are stored.
+- Skeletons and skin weights are not exported; animated characters come out in their bind
+  pose. Animations are kept as raw Granny `.gr2` files.
+- The game font is a bitmap font. It comes out as the original `.abc`, plus a BMFont
+  `.fnt` + `.png` pair that font tools and engines read. There is no TrueType inside the
+  game to recover.
+- Movies are plain Bink `.bik` files already sitting in `data\movies` - nothing to extract.
+- Scripts, nav meshes and other engine data are dumped untouched under `_raw\`.
 
 ### Backend flags drift
 

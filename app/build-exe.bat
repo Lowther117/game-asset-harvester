@@ -28,7 +28,7 @@ call :head "3/6  Installing PyInstaller"
 if errorlevel 1 goto :fail_pip
 
 call :head "4/6  Downloading the extraction backends"
-echo     (CUE4Parse.CLI, umodel, AssetStudioModCLI, Godot RE Tools, QuickBMS)
+echo     (CUE4Parse.CLI, umodel, AssetStudioModCLI, Godot RE Tools, QuickBMS, vgmstream)
 echo     Each comes from its own official source. This can take a few minutes.
 "%VPY%" "%HERE%harvester_app.py" fetch-backends >> "%LOG%" 2>&1
 if errorlevel 1 (

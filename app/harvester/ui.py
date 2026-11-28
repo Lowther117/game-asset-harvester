@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import __version__, config, paths, theme
-from .backends import (REGISTRY, Backend, ENGINE_LABELS, ENGINE_PREFERENCE,
+from .backends import (REGISTRY, Backend, ENGINE_LABELS, ENGINE_PREFERENCE, install_from_zip,
                        dotnet_present, fetch_all, installed_version, probe_help)
 from . import aeskey
 from . import mappings as mapping_lib
@@ -245,6 +245,7 @@ class App(tk.Tk):
         row.pack(fill="x", padx=PAD, pady=4)
         ttk.Button(row, text="Get missing", command=lambda: self._fetch(False)).pack(side="left")
         ttk.Button(row, text="Re-download selected", command=self._refetch_selected).pack(side="left", padx=6)
+        ttk.Button(row, text="Install from zip...", command=self._install_zip).pack(side="left", padx=6)
         ttk.Button(row, text="Check real flags", command=self._probe).pack(side="left", padx=6)
         ttk.Button(row, text="Open homepage", command=self._open_home).pack(side="left", padx=6)
         ttk.Button(row, text="Open backends folder", command=self._open_backends).pack(side="left", padx=6)
@@ -703,7 +704,7 @@ class App(tk.Tk):
         body = [b.name, "", b.summary, "", f"Home: {b.homepage}", f"Licence: {b.licence}"]
         if b.notes:
             body += ["", f"Note: {b.notes}"]
-        body += ["", f"Executable: {exe or 'not installed'}"]
+        body += ["", f"Executable: {exe or ('built into the app' if b.builtin else 'not installed')}"]
         if b.needs_dotnet:
             body.append(f".NET runtime detected: {'yes' if dotnet_present() else 'no'}")
         self._set_detail("\n".join(body))
@@ -745,6 +746,35 @@ class App(tk.Tk):
             messagebox.showinfo("Game Asset Harvester", "Pick a backend in the list first.")
             return
         self._fetch(True, only=[b.key])
+
+    def _install_zip(self) -> None:
+        """For a backend whose site refuses the app's download: the user grabs the
+        zip in a browser and points at it here."""
+        b = self._selected_backend()
+        if not b:
+            messagebox.showinfo("Game Asset Harvester",
+                                "Pick the backend in the list first, then the zip you downloaded.")
+            return
+        if b.builtin:
+            messagebox.showinfo("Game Asset Harvester", f"{b.name} is built into the app.")
+            return
+        f = filedialog.askopenfilename(title=f"The {b.name} zip you downloaded",
+                                       initialdir=str(paths.downloads_dir()),
+                                       filetypes=[("Zip files", "*.zip"), ("All files", "*.*")])
+        if not f:
+            return
+        self.nb.select(self.tab_log)
+
+        def work():
+            try:
+                install_from_zip(b, Path(f), self.log)
+                msg = f"{b.name} installed"
+            except Exception as exc:  # noqa: BLE001
+                msg = f"{b.name}: {exc}"
+                self.log(msg)
+            self._post(lambda: (self._refresh_backends(), self.status.configure(text=msg)))
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _probe(self) -> None:
         b = self._selected_backend()
