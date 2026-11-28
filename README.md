@@ -75,6 +75,22 @@ Everything below is for when you want to drive it by hand.
 4. **Run once with these settings**. Live output in the Log tab, **Cancel** stops it —
    the backend and anything it started, so a helper process cannot keep it hanging.
 
+### Several games in one go
+
+The Source box takes more than one game. **Add another game...** appends a folder,
+**Whole library...** queues every game inside a folder such as `steamapps\common`, or
+type paths yourself separated by `;`. Press **Extract everything** and the games are done
+one after another, each into its own folder under the output folder, with a per-game
+summary at the end of the log. A game the app cannot open is reported and skipped; it
+does not stop the rest.
+
+With several games queued, the AES key, mappings, UE version and QuickBMS script boxes
+are ignored for that run, because one typed value cannot be right for every game. Each
+game gets its own, found automatically.
+
+From the command line: `GameAssetHarvester.exe extract "D:\Games\A" "D:\Games\B" --brute`,
+or `extract "E:\SteamLibrary\steamapps\common" --library --brute` for a whole library.
+
 ### The whole folder, not the first thing it finds
 
 The scan walks the entire tree — 32 levels deep, half a million files, with a two-minute
