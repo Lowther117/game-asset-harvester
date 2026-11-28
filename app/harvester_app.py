@@ -24,7 +24,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from harvester import __version__, config, paths  # noqa: E402
-from harvester.backends import (REGISTRY, dotnet_present, fetch_all,  # noqa: E402
+from harvester.backends import (REGISTRY, dotnet_present, fetch_all, install_from_zip,  # noqa: E402
                                 installed_version, list_assets, probe_help)
 from harvester import mappings as mapping_lib  # noqa: E402
 from harvester import jobs as jobs_mod  # noqa: E402
@@ -98,6 +98,18 @@ def cmd_fetch(args) -> int:
                     print(f"   {name}")
             except Exception as exc:  # noqa: BLE001
                 print(f"   could not list: {exc}")
+        return 0
+    if args.from_zip:
+        if not only or len(only) != 1 or only[0] not in REGISTRY:
+            print("--from-zip needs exactly one backend name, e.g. fetch-backends quickbms "
+                  "--from-zip C:\\Users\\you\\Downloads\\quickbms.zip")
+            return 1
+        try:
+            install_from_zip(REGISTRY[only[0]], Path(args.from_zip), print)
+        except Exception as exc:  # noqa: BLE001
+            print(f"PROBLEMS FOUND: {exc}")
+            return 1
+        print("Installed.")
         return 0
     results = fetch_all(print, only=only, force=args.force, asset=args.asset)
     bad = {k: v for k, v in results.items() if v != "ok"}
@@ -645,6 +657,7 @@ def main() -> int:
     p.add_argument("--force", action="store_true", help="re-download even if present")
     p.add_argument("--list", action="store_true",
                    help="show what the latest release actually offers, download nothing")
+    p.add_argument("--from-zip", help="install ONE backend from a zip you downloaded yourself")
     p.add_argument("--asset", help="regex picking which release asset to take, "
                                    "overriding the built-in guess")
     p.set_defaults(func=cmd_fetch)

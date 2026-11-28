@@ -59,6 +59,9 @@ class Backend:
     exe_patterns: tuple[str, ...] = ()        # ranked regexes for the executable
     needs_dotnet: bool = False
     notes: str = ""
+    builtin: bool = False                     # part of the app itself: nothing to download
+    driver: str = ""                          # run from Python (harvester.native), not one argv
+    manual_zip: str = ""                      # regex for a zip the user downloaded by hand
 
     @property
     def install_dir(self) -> Path:
@@ -66,6 +69,8 @@ class Backend:
 
     def find_exe(self) -> Path | None:
         """Locate this backend's executable in the writable dir or a baked-in copy."""
+        if self.builtin:
+            return None
         roots = [self.install_dir] + [d / self.key for d in paths.bundled_backends_dirs()]
         seen: set[Path] = set()
         for root in roots:
@@ -78,7 +83,7 @@ class Backend:
         return None
 
     def installed(self) -> bool:
-        return self.find_exe() is not None
+        return self.builtin or self.find_exe() is not None
 
 
 def _match_exe(root: Path, patterns: Sequence[str]) -> Path | None:
@@ -193,8 +198,44 @@ _register(Backend(
     homepage="https://aluigi.altervista.org/quickbms.htm",
     licence="GPL-2.0",
     direct_url="https://aluigi.altervista.org/papers/quickbms.zip",
+    # the site 403s some clients outright; the downloader also retries through
+    # Windows' own curl and PowerShell, then looks for a zip in Downloads
+    fallback_urls=("http://aluigi.altervista.org/papers/quickbms.zip",),
+    manual_zip=r"^quickbms.*\.zip$",
     exe_patterns=(r"^quickbms_4gb_files\.exe$", r"^quickbms\.exe$", r"quickbms.*\.exe$", r"\.exe$"),
-    notes="Scripts are a separate download from the same site; point the app at a .bms file.",
+    notes="Scripts are a separate download from the same site; point the app at a .bms file. "
+          "If the automatic download is refused, download quickbms.zip in your browser and "
+          "press Get missing again - the app picks it up from your Downloads folder.",
+))
+
+_register(Backend(
+    key="vgmstream",
+    name="vgmstream",
+    engines=("audio",),
+    summary="Sound banks to .wav: FMOD .fsb/.bank, Wwise .bnk/.wem, XACT .xwb, CRI .acb/.awb "
+            "and a few hundred console formats. Every sound in a bank comes out, named.",
+    homepage="https://vgmstream.org",
+    licence="ISC (vgmstream); bundled codecs carry their own",
+    github_repo="vgmstream/vgmstream",
+    asset_patterns=(r"win64\.zip$", r"win.*64.*\.zip$", r"win\.zip$"),
+    exe_patterns=(r"^vgmstream-cli\.exe$", r"^vgmstream-cli$", r"vgmstream.*cli.*\.exe$"),
+    driver="vgmstream",
+))
+
+_register(Backend(
+    key="smb",
+    name="Stranger's Wrath reader",
+    engines=("strangers",),
+    summary="Built into the app. Reads Oddworld: Stranger's Wrath (PC / HD) .smb bundles: "
+            "textures to .dds, geometry to .obj + .mtl with the textures wired up, "
+            "Granny animations kept as .gr2.",
+    homepage="https://github.com/Lowther117/game-asset-harvester",
+    licence="MIT-0 (part of this app)",
+    builtin=True,
+    driver="smb",
+    notes="Format worked out from the game files, with zocker-160/SMBtool's old Blender "
+          "importer as the starting map. Normal maps in this game are object-space, so "
+          "they look rainbow-coloured - that is correct, not a decoding fault.",
 ))
 
 
@@ -206,6 +247,8 @@ ENGINE_LABELS = {
     "ue1": "Unreal Engine 1",
     "unity": "Unity",
     "godot": "Godot",
+    "strangers": "Oddworld: Stranger's Wrath",
+    "audio": "Sound banks (FMOD / Wwise / XACT / CRI)",
     "generic": "Generic / other archive",
 }
 
@@ -218,6 +261,8 @@ ENGINE_PREFERENCE = {
     "ue1": ("umodel",),
     "unity": ("assetstudio",),
     "godot": ("gdre",),
+    "strangers": ("smb",),
+    "audio": ("vgmstream",),
     "generic": ("quickbms",),
 }
 
@@ -335,9 +380,11 @@ def resolve_download(b: Backend, log: Callable[[str], None] = print) -> tuple[st
 
 
 def _manual_install_message(b: Backend, detail: str) -> str:
+    tail = (" Or just download the zip in your browser and press Get missing again - the app "
+            "finds it in your Downloads folder." if b.manual_zip else "")
     return (f"{b.name}: could not be downloaded automatically ({detail}). "
             f"Download it yourself from {b.homepage} and unzip it into "
-            f"{b.install_dir} - the app looks there before anything baked into the exe.")
+            f"{b.install_dir} - the app looks there before anything baked into the exe.{tail}")
 
 
 def _first_reachable(urls: Sequence[str], b: Backend) -> str:
@@ -377,9 +424,78 @@ def list_assets(b: Backend) -> list[str]:
     return [f"{tag}: {a['name']}" for a in data.get("assets", [])]
 
 
+def _os_download(url: str, referer: str, log: Callable[[str], None]) -> bytes:
+    """Fetch through Windows' own curl.exe, then PowerShell.
+
+    Some hosts (aluigi.altervista.org is the known one) refuse Python's HTTP
+    client outright - a 403 whatever headers it sends - but serve the same file
+    to curl or a browser. Both ship with Windows 10 and later.
+    """
+    if os.name != "nt":
+        return b""
+    import tempfile
+    tmp = Path(tempfile.mkdtemp(prefix="gah-dl-"))
+    out = tmp / "download.bin"
+    root = os.environ.get("SystemRoot", r"C:\Windows")
+    attempts = []
+    curl = Path(root) / "System32" / "curl.exe"
+    if curl.is_file():
+        attempts.append(("curl", [str(curl), "-L", "--fail", "-sS", "-A", USER_AGENT,
+                                  "-e", referer or url, "-o", str(out), url]))
+    ps = (f"$ProgressPreference='SilentlyContinue'; "
+          f"Invoke-WebRequest -UseBasicParsing -Uri '{url}' -OutFile '{out}' "
+          f"-UserAgent '{USER_AGENT}' -Headers @{{Referer='{referer or url}'}}")
+    attempts.append(("PowerShell", ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                                    "-Command", ps]))
+    try:
+        for label, argv in attempts:
+            try:
+                out.unlink(missing_ok=True)
+                r = subprocess.run(argv, capture_output=True, text=True, timeout=600,
+                                   stdin=subprocess.DEVNULL, creationflags=_NO_WINDOW)
+            except Exception as exc:  # noqa: BLE001
+                log(f"    {label}: {exc}")
+                continue
+            if r.returncode == 0 and out.is_file() and out.stat().st_size > 0:
+                log(f"    {label} got it")
+                return out.read_bytes()
+            err = ((r.stderr or r.stdout or "").strip().splitlines() or ["no output"])[-1]
+            log(f"    {label}: {err[:200]}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return b""
+
+
+def manual_zips(b: Backend) -> list[Path]:
+    """Zips matching this backend that the user downloaded by hand, newest first."""
+    if not b.manual_zip:
+        return []
+    rx = re.compile(b.manual_zip, re.I)
+    found: list[Path] = []
+    for folder in {paths.downloads_dir(), paths.app_dir()}:
+        try:
+            found += [p for p in folder.iterdir() if p.is_file() and rx.search(p.name)]
+        except OSError:
+            continue
+    return sorted(found, key=lambda p: p.stat().st_mtime, reverse=True)
+
+
+def install_from_zip(b: Backend, zip_path: Path, log: Callable[[str], None] = print) -> Path:
+    """Install a backend from a zip already on disk (downloaded in a browser)."""
+    zip_path = Path(zip_path)
+    blob = zip_path.read_bytes()
+    if not zipfile.is_zipfile(io.BytesIO(blob)):
+        raise RuntimeError(f"{zip_path} is not a zip file")
+    log(f"{b.name}: installing from {zip_path}")
+    return _unpack(b, blob, zip_path.name, "manual", str(zip_path), log)
+
+
 def install_backend(b: Backend, log: Callable[[str], None] = print, force: bool = False,
                     asset: str | None = None) -> Path:
     """Download and unpack a backend. Returns the path to its executable."""
+    if b.builtin:
+        log(f"{b.name}: built into the app, nothing to download")
+        return paths.app_dir()
     if not force:
         existing = b.find_exe()
         if existing:
@@ -387,49 +503,73 @@ def install_backend(b: Backend, log: Callable[[str], None] = print, force: bool 
             return existing
 
     log(f"{b.name}: fetching")
-    if asset and b.github_repo:
-        data = json.loads(_http_get(GITHUB_API.format(repo=b.github_repo)).decode("utf-8"))
-        version = data.get("tag_name", "?")
-        picked = [a for a in data.get("assets", []) if a.get("browser_download_url")
-                  and re.search(asset, a.get("name", ""), re.I)]
-        if not picked:      # never fall back to "the first asset" when one was asked for
-            raise RuntimeError(f"{b.name}: no asset in release {version} matches /{asset}/ - "
-                               f"run fetch-backends {b.key} --list to see the real names")
-        urls = [picked[0]["browser_download_url"]]
-    elif b.github_repo:
-        url, version = resolve_download(b, log)
-        urls = [url]
-    else:
-        urls, version = candidate_urls(b, log), "latest"
-
-    if not urls:
-        raise RuntimeError(_manual_install_message(b, "no download link could be found"))
+    problems: list[str] = []
+    urls: list[str] = []
+    version = "latest"
+    try:
+        if asset and b.github_repo:
+            data = json.loads(_http_get(GITHUB_API.format(repo=b.github_repo)).decode("utf-8"))
+            version = data.get("tag_name", "?")
+            picked = [a for a in data.get("assets", []) if a.get("browser_download_url")
+                      and re.search(asset, a.get("name", ""), re.I)]
+            if not picked:      # never fall back to "the first asset" when one was asked for
+                raise RuntimeError(f"{b.name}: no asset in release {version} matches /{asset}/ - "
+                                   f"run fetch-backends {b.key} --list to see the real names")
+            urls = [picked[0]["browser_download_url"]]
+        elif b.github_repo:
+            url, version = resolve_download(b, log)
+            urls = [url]
+        else:
+            urls = candidate_urls(b, log)
+    except Exception as exc:  # noqa: BLE001 - a by-hand zip may still save the day
+        if not manual_zips(b):
+            raise
+        problems.append(str(exc))
 
     blob = b""
     used = ""
-    problems: list[str] = []
+    referer = b.scrape_page or b.homepage
     for url in urls:
         try:
             log(f"  trying {url}")
-            blob = _http_get(url, timeout=300, referer=b.scrape_page or b.homepage)
+            blob = _http_get(url, timeout=300, referer=referer)
             used = url
             break
         except Exception as exc:  # noqa: BLE001
             problems.append(f"{url} -> {exc}")
             log(f"    {exc}")
+            blob = _os_download(url, referer, log)
+            if blob:
+                used = url
+                break
+    if blob and (used.lower().endswith(".zip") or blob[:2] == b"PK") \
+            and not zipfile.is_zipfile(io.BytesIO(blob)):
+        problems.append(f"{used} did not return a zip file - blocked, or the download was cut short")
+        blob = b""
     if not blob:
+        for z in manual_zips(b):
+            log(f"  using the copy you downloaded: {z}")
+            try:
+                return install_from_zip(b, z, log)
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"{z} -> {exc}")
+        if not urls and not problems:
+            raise RuntimeError(_manual_install_message(b, "no download link could be found"))
         raise RuntimeError(_manual_install_message(b, "; ".join(problems)))
-    url = used
-    log(f"  {version} <- {url}")
+    log(f"  {version} <- {used}")
     log(f"  {len(blob) / 1048576:.1f} MB downloaded")
+    return _unpack(b, blob, used.rsplit("/", 1)[-1], version, used, log)
 
-    name = url.rsplit("/", 1)[-1].lower()
-    # check BEFORE wiping the old copy: a block page or a cut-off download must not
-    # cost a working install
+
+def _unpack(b: Backend, blob: bytes, filename: str, version: str, source: str,
+            log: Callable[[str], None]) -> Path:
+    name = filename.lower()
     if (name.endswith(".zip") or blob[:2] == b"PK") and not zipfile.is_zipfile(io.BytesIO(blob)):
         raise RuntimeError(_manual_install_message(
-            b, f"{url} did not return a zip file - blocked, or the download was cut short"))
+            b, f"{source} is not a zip file - blocked, or the download was cut short"))
 
+    # checked above BEFORE wiping the old copy: a block page or a cut-off
+    # download must not cost a working install
     dest = b.install_dir
     if dest.exists():
         shutil.rmtree(dest, ignore_errors=True)
@@ -444,11 +584,8 @@ def install_backend(b: Backend, log: Callable[[str], None] = print, force: bool 
                 tf.extractall(dest, filter="data")   # 3.12+ (and backports)
             except TypeError:
                 tf.extractall(dest)
-    elif name.endswith(".exe"):
-        target = dest / url.rsplit("/", 1)[-1]
-        target.write_bytes(blob)
     else:
-        (dest / url.rsplit("/", 1)[-1]).write_bytes(blob)
+        (dest / filename).write_bytes(blob)
 
     # a single top-level folder is the common shape - leave it, find_exe recurses
     for p in dest.rglob("*"):
@@ -461,15 +598,18 @@ def install_backend(b: Backend, log: Callable[[str], None] = print, force: bool 
     exe = b.find_exe()
     if not exe:
         raise RuntimeError(
-            f"{b.name}: downloaded and unpacked to {dest} but no executable matched "
+            f"{b.name}: unpacked to {dest} but no executable matched "
             f"{b.exe_patterns}. Look in that folder and check the release layout."
         )
     log(f"  installed: {exe}")
-    (dest / "VERSION.txt").write_text(f"{version}\n{url}\n", "utf-8")
+    (dest / "VERSION.txt").write_text(f"{version}\n{source}\n", "utf-8")
     return exe
 
 
 def installed_version(b: Backend) -> str:
+    if b.builtin:
+        from . import __version__
+        return f"built in ({__version__})"
     for root in [b.install_dir] + [d / b.key for d in paths.bundled_backends_dirs()]:
         f = root / "VERSION.txt"
         if f.is_file():
@@ -517,6 +657,8 @@ def dotnet_present() -> bool:
 
 def probe_help(b: Backend, timeout: int = 30) -> str:
     """Ask the installed backend what it actually accepts. Flags drift between versions."""
+    if b.builtin:
+        return f"{b.name} is part of the app - no command line.\n\n{b.summary}\n\n{b.notes}"
     exe = b.find_exe()
     if not exe:
         return f"{b.name} is not installed."

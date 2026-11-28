@@ -155,6 +155,8 @@ def resolve_ue_tag(job: "Job", opts: ExportOptions) -> str:
 
 
 def build_command(backend: Backend, job: Job, opts: ExportOptions, out_dir: Path) -> list[str]:
+    if backend.driver:          # run from Python, see harvester.native
+        return [f"[{backend.name}, run inside the app]", str(job.target), "->", str(out_dir)]
     exe = backend.find_exe()
     if not exe:
         raise UnsupportedJob(f"{backend.name} is not installed - fetch it on the Backends tab.")
@@ -907,7 +909,13 @@ class Runner:
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
             opts = self.ensure_key(job, opts)
-            argv = build_command(backend, job, opts, out_dir)
+            if backend.driver:
+                if not backend.installed():
+                    raise UnsupportedJob(f"{backend.name} is not installed - fetch it on "
+                                         f"the Backends tab.")
+                argv = [backend.name, str(job.target), str(out_dir)]
+            else:
+                argv = build_command(backend, job, opts, out_dir)
         except Exception as exc:  # noqa: BLE001
             job.status = "failed"
             job.message = str(exc)
@@ -944,7 +952,10 @@ class Runner:
         self._counts = {}
         self._total_packages = 0
         self._fatal = ""
-        rc = self._stream(argv, cwd=str(Path(argv[0]).parent))
+        if backend.driver:
+            rc = self._drive(backend, job, out_dir)
+        else:
+            rc = self._stream(argv, cwd=str(Path(argv[0]).parent))
 
         after = _snapshot(out_dir)
         # new OR rewritten: a re-run over an earlier export overwrites the same names
@@ -1000,6 +1011,24 @@ class Runner:
 
         self.log(f"   {job.status}: {job.message}")
         self.on_update(job)
+
+    def _drive(self, backend: Backend, job: Job, out_dir: Path) -> int:
+        """Run a Python-driven backend (harvester.native) instead of one command."""
+        from . import native
+
+        def on_proc(proc):
+            self._proc = proc
+            if proc is not None and self._cancel.is_set():
+                self.cancel()
+
+        try:
+            return native.run(backend.driver, backend.find_exe(), Path(job.target), out_dir,
+                              self.log, self._cancel.is_set, on_proc)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"   {backend.name} stopped: {exc}")
+            return 1
+        finally:
+            self._proc = None
 
     def _stream(self, argv: list[str], cwd: str | None) -> int:
         creation = 0

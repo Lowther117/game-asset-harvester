@@ -9,6 +9,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import smb
 from .backends import ENGINE_LABELS
 from .ueversion import UEVersion, detect_ue_version
 
@@ -41,6 +42,15 @@ SIGNATURES: dict[str, tuple[str, int]] = {
     ".resS": ("unity", 6),
     ".resource": ("unity", 3),
     ".pck": ("godot", 9),
+    ".smb": ("strangers", 9),        # only counted when the bundle magic matches
+    # sound banks: vgmstream decodes these to .wav whatever engine the game uses
+    ".fsb": ("audio", 6),
+    ".bank": ("audio", 5),
+    ".xwb": ("audio", 6),
+    ".bnk": ("audio", 5),
+    ".wem": ("audio", 4),
+    ".acb": ("audio", 5),
+    ".awb": ("audio", 4),
     ".vpk": ("generic", 6),
     ".pk3": ("generic", 6),
     ".pk4": ("generic", 6),
@@ -76,6 +86,9 @@ AMBIGUOUS_UE_EXTS = {".umap", ".u"}
 # Evidence that genuinely only exists from UE4 onwards.
 MODERN_UE_EVIDENCE = {".pak", ".utoc", ".ucas", ".uasset", ".uexp", ".ubulk",
                       "marker"}
+
+# engines whose backend is a Python driver that walks the whole folder itself
+WHOLE_TREE_ENGINES = {"strangers", "audio"}
 
 UE_CONTAINER_EXTS = {".pak", ".utoc", ".ucas", ".uasset", ".uexp", ".ubulk", ".umap"}
 UE_CLIMB_DIRS = {"paks", "content"}
@@ -297,6 +310,8 @@ def detect(root: Path, limit: int = MAX_SCAN_FILES) -> Detection:
         scanned += 1
         ext = entry.suffix
         sig = SIGNATURES.get(ext) or SIGNATURES.get(ext.lower())
+        if sig and sig[0] == "strangers" and not smb.is_smb(entry):
+            sig = None
         if sig:
             add(sig[0], sig[1], entry, ext.lower())
         elif ext.lower() == ".exe" and len(entry.relative_to(root).parts) <= 2 \
@@ -409,6 +424,8 @@ def all_targets(root: Path, finding: Finding) -> list[Path]:
         out = [f for f in finding.files if f.suffix.lower() == ".pck"]
         out += [f for f in finding.files if f.suffix.lower() == ".exe"]
         return out or [_input_target(root, finding)]
+    if finding.engine in WHOLE_TREE_ENGINES:
+        return [root]           # the driver walks the tree itself, one job covers it
     if finding.engine == "generic":
         return finding.files[:64] or [root]
     return list(finding.locations) or [_input_target(root, finding)]
