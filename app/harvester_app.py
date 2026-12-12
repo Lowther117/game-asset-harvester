@@ -559,7 +559,6 @@ def cmd_selftest(_args) -> int:
 
     # the AES key finder: the cipher itself, then a whole synthetic encrypted game
     from harvester import aes, aeskey
-    import os
     rk = aes.expand_key(bytes(range(32)))
     ct = aes.encrypt_block(bytes.fromhex("00112233445566778899aabbccddeeff"), rk)
     check("AES-256 matches the FIPS-197 test vector",
