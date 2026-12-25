@@ -11,7 +11,7 @@ from typing import Callable
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
-from . import __version__, config, paths, theme
+from . import __version__, config, paths, scrolling, theme
 from .backends import (REGISTRY, Backend, ENGINE_LABELS, ENGINE_PREFERENCE, install_from_zip,
                        dotnet_present, fetch_all, installed_version, probe_help)
 from . import aeskey
@@ -44,6 +44,7 @@ class App(tk.Tk):
 
         self._build()
         self._apply_theme()
+        scrolling.install(self)     # two fingers / wheel scroll whatever is under the pointer
         for cls in ("all", "TEntry", "TCombobox", "Text"):   # Tk gives Ctrl-D to entries as "delete char"
             self.bind_class(cls, "<Control-d>", self._on_ctrl_d)
             self.bind_class(cls, "<Control-D>", self._on_ctrl_d)
