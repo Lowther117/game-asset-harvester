@@ -370,15 +370,26 @@ def apply(root, mode=None) -> dict:
     style.configure("Sash", sashthickness=5, gripcount=0, background=c["border"],
                     lightcolor=c["border"], bordercolor=c["border"])
     for orient in ("Vertical", "Horizontal"):
+        # A slim bar with no arrow buttons (two fingers or the wheel scroll
+        # everything, see scrolling.py). ttk marks a bar "disabled" when the
+        # whole of its list is in view; it is then drawn in the trough colour,
+        # so a bar only shows when there is something to scroll.
+        long, across = ("ns", "we") if orient == "Vertical" else ("we", "ns")
+        try:
+            style.layout(f"{orient}.TScrollbar", [(f"{orient}.Scrollbar.trough", {
+                "sticky": long, "children": [(f"{orient}.Scrollbar.thumb",
+                                              {"expand": "1", "sticky": "nswe"})]})])
+        except Exception:      # noqa: BLE001 - a ttk without these elements keeps its arrows
+            pass
         style.configure(f"{orient}.TScrollbar", background=c["field_border"],
                         troughcolor=c["bg"], bordercolor=c["bg"],
                         lightcolor=c["field_border"], darkcolor=c["field_border"],
-                        arrowcolor=c["dim"], gripcount=0)
+                        arrowcolor=c["dim"], gripcount=0, arrowsize=9, width=9)
         style.map(f"{orient}.TScrollbar",
-                  background=[("pressed", c["accent"]), ("active", c["accent"])],
-                  lightcolor=[("pressed", c["accent"]), ("active", c["accent"])],
-                  darkcolor=[("pressed", c["accent"]), ("active", c["accent"])],
-                  arrowcolor=[("active", c["accent_text"])])
+                  background=[("disabled", c["bg"]), ("pressed", c["accent"]), ("active", c["accent"])],
+                  lightcolor=[("disabled", c["bg"]), ("pressed", c["accent"]), ("active", c["accent"])],
+                  darkcolor=[("disabled", c["bg"]), ("pressed", c["accent"]), ("active", c["accent"])],
+                  arrowcolor=[("disabled", c["bg"]), ("active", c["accent_text"])])
         style.configure(f"{orient}.TProgressbar", background=c["accent"],
                         troughcolor=c["field"], bordercolor=c["field_border"],
                         lightcolor=c["accent"], darkcolor=c["accent"])
